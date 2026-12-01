@@ -17,6 +17,7 @@ import re
 import subprocess
 import tempfile
 from functools import cache
+from math import prod
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -521,6 +522,11 @@ class PtxLauncher:
     @property
     def signature(self):
         return self._kernel.signature
+
+    @property
+    def cluster_jobs(self) -> int:
+        """Count physical clusters launched by this kernel."""
+        return prod(self._kernel.grid_dim) // prod(self._kernel.cluster_dim or (1, 1, 1))
 
     def resident_clusters(self) -> int:
         """Query capacity in whole clusters on the current CUDA device.

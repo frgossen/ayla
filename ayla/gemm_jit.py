@@ -461,6 +461,58 @@ def build_gemm_module(
     return apply_gemm_schedule_seed_post_build(module, seed)
 
 
+def prepare_gemm_launcher(
+    operation: str,
+    dtype: str,
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
+    seed: GemmScheduleSeed,
+):
+    """Compile a measured GEMM and avoid extra waves from wide multicast."""
+    from .ptx_codegen import make_ptx_kernel
+    from .ptx_runtime import make_ptx_launcher
+
+    def build(candidate: GemmScheduleSeed):
+        module = build_gemm_module(operation, dtype, batch, m, n, k, candidate)
+        return make_ptx_launcher(make_ptx_kernel(module))
+
+    assert seed.builder_config is not None
+    config = seed.builder_config
+    cluster_m = _as_int(config.get("cluster_m_ctas", 1))
+    cluster_n = _as_int(config.get("cluster_n_ctas", 1))
+    preferred_size = max(cluster_m, cluster_n)
+    paired_seed = None
+    if (
+        preferred_size in (4, 8)
+        and min(cluster_m, cluster_n) == 1
+        and config.get("output_grid_size") is None
+        and seed.captured_config.get("multicast") is True
+    ):
+        pair = {"cluster_m_ctas": min(cluster_m, 2), "cluster_n_ctas": min(cluster_n, 2)}
+        paired_seed = replace(
+            seed,
+            captured_config={**seed.captured_config, **pair},
+            builder_config={**config, **pair},
+        )
+
+    preferred = build(seed)
+    if paired_seed is None:
+        return preferred
+    jobs, capacity = preferred.cluster_jobs, preferred.resident_clusters()
+    if jobs <= capacity:
+        return preferred
+
+    paired = build(paired_seed)
+    pair_capacity = paired.resident_clusters()
+    if pair_capacity > 0 and (
+        capacity == 0 or math.ceil(paired.cluster_jobs / pair_capacity) < math.ceil(jobs / capacity)
+    ):
+        return paired
+    return preferred
+
+
 def gemm_jit_compiler(
     operation: str,
     dtype: str,
@@ -470,9 +522,6 @@ def gemm_jit_compiler(
     The dynamic template only gives the launcher its operand signature; each
     specialization is rebuilt with :func:`build_gemm_module`.
     """
-    from .ptx_codegen import make_ptx_kernel
-    from .ptx_runtime import make_ptx_launcher
-
     if operation not in ("mm", "addmm", "bmm"):
         raise ValueError(f"unsupported GEMM operation {operation}")
     d = _IR_DTYPES[dtype]
@@ -504,7 +553,7 @@ def gemm_jit_compiler(
             raise ValueError(
                 f"{kernel.name}: no schedule for {operation} {tuple(batch)}x{m}x{n}x{k}"
             )
-        scheduled = build_gemm_module(
+        return prepare_gemm_launcher(
             operation,
             dtype,
             batch[0] if batch else 1,
@@ -513,7 +562,6 @@ def gemm_jit_compiler(
             k,
             schedule,
         )
-        return make_ptx_launcher(make_ptx_kernel(scheduled))
 
     return ShapeSpecializingJITCompiler(template, compile_specialization)
 
