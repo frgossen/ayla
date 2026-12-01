@@ -119,7 +119,8 @@ static py::dict kernel_resources(
         attr.value.clusterDim.y = cy;
         attr.value.clusterDim.z = cz;
         CUlaunchConfig config{};
-        config.gridDimX = gx; config.gridDimY = gy; config.gridDimZ = gz;
+        // Probe a cluster-aligned grid large enough to expose device capacity.
+        config.gridDimX = cx * 4096; config.gridDimY = cy; config.gridDimZ = cz;
         config.blockDimX = bx; config.blockDimY = by; config.blockDimZ = bz;
         config.sharedMemBytes = shared_mem_bytes;
         config.attrs = &attr; config.numAttrs = 1;
@@ -133,6 +134,9 @@ static py::dict kernel_resources(
     result["smem_bytes_per_cta"] = static_smem + shared_mem_bytes;
     result["resident_ctas_on_device"] = capacity;
     result["grid_ctas"] = static_cast<int64_t>(gx) * gy * gz;
+    int cluster_size = cx * cy * cz;
+    result["resident_clusters"] = capacity / cluster_size;
+    result["cluster_jobs"] = static_cast<int64_t>(gx) * gy * gz / cluster_size;
     return result;
 }
 

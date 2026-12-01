@@ -1,3 +1,6 @@
+import math
+from types import SimpleNamespace
+
 import pytest
 
 from ayla.base.ir import find_ops_of_type
@@ -5,7 +8,9 @@ from ayla.gemm_jit import (
     _DEFAULTS,
     _module,
     _seed,
+    GemmScheduleSeed,
     gemm_jit_compiler,
+    prepare_gemm_launcher,
     select_gemm_schedule,
 )
 from ayla.gemm_schedule_table import CONFIGS, SCHEDULES
@@ -62,6 +67,7 @@ def test_nothing_legal_is_declined():
 @pytest.mark.parametrize("operation", ["mm", "addmm", "bmm"])
 def test_specialization_builds_the_table_schedule(operation, monkeypatch):
     import torch
+    from ayla.ptx_runtime import PtxLauncher
 
     [(batch, m, n, k)] = list(SCHEDULES[operation, "bfloat16"])[:1]
     lead = (batch,) if operation == "bmm" else ()
@@ -88,9 +94,47 @@ def test_specialization_builds_the_table_schedule(operation, monkeypatch):
     from contextlib import nullcontext
 
     monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(
+        PtxLauncher, "resources",
+        lambda _: dict(local_bytes_per_thread=0, resident_ctas_on_device=132, grid_ctas=132),
+    )
     launcher = compiler._launcher(())
     assert launcher.name == operation
     assert compiler.cache_size == 1
+
+
+@pytest.mark.parametrize(
+    ("wide_capacity", "pair_capacity", "expected_size"),
+    [(3, 6, 4), (2, 6, 2), (2, 5, 4)],
+)
+def test_multicast_launcher_selects_by_resident_waves(
+    monkeypatch, wide_capacity, pair_capacity, expected_size,
+):
+    from ayla import ptx_runtime
+
+    def launcher(kernel):
+        size = math.prod(kernel.cluster_dim)
+        jobs = math.prod(kernel.grid_dim) // size
+        capacity = {2: pair_capacity, 4: wide_capacity}[size]
+        return SimpleNamespace(
+            cluster_size=size,
+            resources=lambda: dict(
+                cluster_jobs=jobs, resident_clusters=capacity,
+                grid_ctas=jobs * size, resident_ctas_on_device=capacity * size,
+                local_bytes_per_thread=0,
+            ),
+        )
+
+    monkeypatch.setattr(ptx_runtime, "make_ptx_launcher", launcher)
+    config = dict(
+        output_m_tile=64, output_n_tile=64, cluster_n_ctas=4,
+        ptx_optimization_level=None, operand_move_attrs={"lhs": {"multicast": True}},
+    )
+    seed = GemmScheduleSeed(
+        dict(config, multicast=True), config, (), None, None,
+    )
+    compiled = prepare_gemm_launcher("mm", "bfloat16", 1, 192, 256, 448, seed)
+    assert compiled.cluster_size == expected_size
 
 
 def test_addmm_transpose_uses_existing_column_major_view():

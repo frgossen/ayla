@@ -14,7 +14,7 @@ from typing import cast
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 import textwrap
 from functools import cache
@@ -541,6 +541,75 @@ def build_gemm_module(
     return apply_gemm_schedule_seed_post_build(module, seed)
 
 
+def prepare_gemm_launcher(
+    operation: str,
+    dtype: str,
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
+    seed: GemmScheduleSeed,
+    *,
+    lhs_column_major: bool = False,
+    rhs_column_major: bool = False,
+    lhs_batch_interleaved: bool = False,
+    rhs_batch_interleaved: bool = False,
+):
+    """Compile a measured GEMM and avoid extra waves from wide multicast."""
+    from .ptx_codegen import make_ptx_kernel
+    from .ptx_runtime import make_ptx_launcher
+
+    def build(candidate: GemmScheduleSeed):
+        module = build_gemm_module(
+            operation, dtype, batch, m, n, k, candidate,
+            lhs_column_major=lhs_column_major,
+            rhs_column_major=rhs_column_major,
+            lhs_batch_interleaved=lhs_batch_interleaved,
+            rhs_batch_interleaved=rhs_batch_interleaved,
+        )
+        launcher = make_ptx_launcher(make_ptx_kernel(module))
+        return launcher, launcher.resources()
+
+    assert seed.builder_config is not None
+    config = seed.builder_config
+    cluster_m = _as_int(config.get("cluster_m_ctas", 1))
+    cluster_n = _as_int(config.get("cluster_n_ctas", 1))
+    preferred_size = max(cluster_m, cluster_n)
+    paired_seed = None
+    if (
+        preferred_size in (4, 8)
+        and min(cluster_m, cluster_n) == 1
+        and config.get("output_grid_size") is None
+        and seed.captured_config.get("multicast") is True
+    ):
+        pair = {"cluster_m_ctas": min(cluster_m, 2), "cluster_n_ctas": min(cluster_n, 2)}
+        paired_seed = replace(
+            seed,
+            captured_config={**seed.captured_config, **pair},
+            builder_config={**config, **pair},
+        )
+
+    launcher, resources = build(seed)
+    if paired_seed is not None:
+        jobs, capacity = resources["cluster_jobs"], resources["resident_clusters"]
+        # A single wave is already the minimum.
+        if jobs > capacity:
+            paired, pair_resources = build(paired_seed)
+            pair_capacity = pair_resources["resident_clusters"]
+            if (
+                pair_capacity > 0
+                and pair_resources["local_bytes_per_thread"] == 0
+                and (
+                    capacity == 0
+                    or math.ceil(pair_resources["cluster_jobs"] / pair_capacity)
+                    < math.ceil(jobs / capacity)
+                )
+            ):
+                launcher, resources = paired, pair_resources
+    validate_compiled_gemm(resources)
+    return launcher
+
+
 def gemm_jit_compiler(
     operation: str,
     dtype: str,
@@ -556,9 +625,6 @@ def gemm_jit_compiler(
     The dynamic template only gives the launcher its operand signature; each
     specialization is rebuilt with :func:`build_gemm_module`.
     """
-    from .ptx_codegen import make_ptx_kernel
-    from .ptx_runtime import make_ptx_launcher
-
     if (lhs_batch_interleaved or rhs_batch_interleaved) and (
         operation != "bmm" or lhs_column_major or rhs_column_major
     ):
@@ -608,7 +674,7 @@ def gemm_jit_compiler(
             raise ValueError(
                 f"{kernel.name}: no schedule for {operation} {tuple(batch)}x{m}x{n}x{k}"
             )
-        scheduled = build_gemm_module(
+        return prepare_gemm_launcher(
             operation,
             dtype,
             batch[0] if batch else 1,
@@ -621,9 +687,6 @@ def gemm_jit_compiler(
             lhs_batch_interleaved=lhs_batch_interleaved,
             rhs_batch_interleaved=rhs_batch_interleaved,
         )
-        launcher = make_ptx_launcher(make_ptx_kernel(scheduled))
-        validate_compiled_gemm(launcher.resources())
-        return launcher
 
     return ShapeSpecializingJITCompiler(template, compile_specialization)
 
