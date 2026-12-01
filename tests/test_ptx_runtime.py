@@ -95,6 +95,7 @@ def test_cwise_add():
     )
     ptx_launcher = make_ptx_launcher(kernel)
     ptx_launcher.ensure_loaded()
+    assert ptx_launcher.resident_clusters() > grid
     ptx_launcher(a, b, c)
 
     torch.cuda.synchronize()
@@ -143,6 +144,8 @@ def test_cluster_block_ids_and_barrier_reach_the_launch():
     launcher = make_ptx_launcher(make_ptx_kernel(module))
     actual = torch.empty(2, device="cuda")
 
+    # The launch contains one cluster, but the occupancy query uses a full grid.
+    assert launcher.resident_clusters() > 1
     launcher(actual)
     torch.cuda.synchronize()
 

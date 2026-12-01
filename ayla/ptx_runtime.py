@@ -92,6 +92,42 @@ static uintptr_t module_get_function(
     return reinterpret_cast<uintptr_t>(fn);
 }
 
+static int resident_clusters(
+    uintptr_t function_handle,
+    std::tuple<int, int, int> block_dim,
+    std::tuple<int, int, int> cluster_dim,
+    unsigned int shared_mem_bytes
+) {
+    auto fn = reinterpret_cast<CUfunction>(function_handle);
+    auto [bx, by, bz] = block_dim;
+    auto [cx, cy, cz] = cluster_dim;
+    if (cx * cy * cz == 1) {
+        int blocks_per_sm, sms;
+        CUdevice device;
+        CU_CHECK(cuCtxGetDevice(&device));
+        CU_CHECK(cuDeviceGetAttribute(
+            &sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
+        CU_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, fn, bx * by * bz, shared_mem_bytes));
+        return blocks_per_sm * sms;
+    }
+
+    // Keep the grid aligned to the compiled cluster shape and large enough
+    // that the number of jobs in the actual launch cannot cap occupancy.
+    CUlaunchConfig config{};
+    config.gridDimX = cx * 4096;
+    config.gridDimY = cy;
+    config.gridDimZ = cz;
+    config.blockDimX = bx;
+    config.blockDimY = by;
+    config.blockDimZ = bz;
+    config.sharedMemBytes = shared_mem_bytes;
+    // PTX declares the required dimensions with .reqnctapercluster.
+    int clusters;
+    CU_CHECK(cuOccupancyMaxActiveClusters(&clusters, fn, &config));
+    return clusters;
+}
+
 static CUtensorMapL2promotion parse_l2_promotion(
     const std::string& l2_promotion
 ) {
@@ -337,6 +373,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("ptx"), py::arg("optimization_level") = -1);
     m.def("module_unload", &module_unload);
     m.def("module_get_function", &module_get_function);
+    m.def("resident_clusters", &resident_clusters);
     m.def("launch_kernel", &launch_kernel,
           py::arg("function_handle"),
           py::arg("grid_dim"),
@@ -360,6 +397,14 @@ class _LauncherExtension(Protocol):
     def module_unload(self, module: int) -> None: ...
 
     def module_get_function(self, module: int, name: str) -> int: ...
+
+    def resident_clusters(
+        self,
+        function: int,
+        block_dim: tuple[int, int, int],
+        cluster_dim: tuple[int, int, int],
+        shared_mem_bytes: int,
+    ) -> int: ...
 
     def launch_kernel(
         self,
@@ -476,6 +521,20 @@ class PtxLauncher:
     @property
     def signature(self):
         return self._kernel.signature
+
+    def resident_clusters(self) -> int:
+        """Query capacity in whole clusters on the current CUDA device.
+
+        For an unclustered kernel, each block counts as a cluster of one.
+        """
+        self.ensure_loaded()
+        assert self._ext is not None and self._function is not None
+        return self._ext.resident_clusters(
+            self._function,
+            self._kernel.block_dim,
+            self._kernel.cluster_dim or (1, 1, 1),
+            self._kernel.shared_mem_bytes,
+        )
 
     def __call__(self, *tensors) -> None:
         self.ensure_loaded()
