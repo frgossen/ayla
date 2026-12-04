@@ -372,6 +372,8 @@ def _schedule_matmul(
         CollectiveAxis.Y,
     ),
     output_grid_fast_axis: str = "n",
+    output_grid_pocket: tuple[int, int] | None = None,
+    output_grid_pocket_order: str = "m",
     output_reversed_dims: tuple[str, ...] = (),
     output_m_tile: int = 128,
     output_n_tile: int = 256,
@@ -432,8 +434,14 @@ def _schedule_matmul(
         extent = {output_grid_axes[0]: cluster_m_ctas, output_grid_axes[1]: cluster_n_ctas}
         cluster_dim = (extent.get(CollectiveAxis.X, 1), extent.get(CollectiveAxis.Y, 1), 1)
     layout = ClusterLayout(cluster_m_ctas, cluster_n_ctas, cluster_dim or (cluster_m_ctas,cluster_n_ctas,1), cta_group)
+    from ..output_grid import POCKET_ORDERS, validate_pocket
+    validate_pocket(output_grid_pocket)
+    if output_grid_pocket_order not in POCKET_ORDERS:
+        raise ValueError("invalid pocket traversal order")
+    if output_grid_pocket is not None and (output_m_tiles_per_cta != 1 or output_n_tiles_per_cta != 1):
+        raise ValueError("output pockets require one output tile per CTA")
     clustered_work = output_grid_size is not None and layout.size > 1 and (
-        layout.size > cta_group or layout.physical != (cta_group,1,1))
+        layout.size > cta_group or layout.physical != (cta_group,1,1) or output_grid_pocket is not None)
     if clustered_work and output_grid_size % layout.size:
         raise ValueError('persistent cluster grids require complete CTA rank groups')
     paired_maximum_n = 512 if output_store == "stmatrix" else 256
@@ -682,7 +690,9 @@ def _schedule_matmul(
                 op_label_filter="mm",
                 allow_partial_tiles=(layout.size > 1 or paired or m % output_m_tile != 0 or n % output_n_tile != 0),
                 pad_to_cluster=layout.size > 1 and (output_grid_size is None or cross_job_pipeline or clustered_work),
-                cluster_layout=layout if clustered_work else None,
+                cluster_layout=layout if clustered_work or (output_grid_size is not None and output_grid_pocket is not None) else None,
+                output_grid_pocket=output_grid_pocket,
+                output_grid_pocket_order=output_grid_pocket_order,
                 reversed_dims=list(output_reversed_dims),
             )
         )
@@ -760,9 +770,10 @@ def _schedule_matmul(
         pipeline.add_pass(LICM(reuse_tmem_allocation=True))
         pipeline.add_pass(LICM(reuse_tmem_allocation=True))
     scheduled = pipeline.run(module)
-    if layout.size > 1 and (clustered_work or layout.physical != tuple(d or 1 for d in scheduled.body.ops[0].cluster_dim) or layout.m > cta_group):
+    if output_grid_pocket is not None or layout.size > 1 and (clustered_work or layout.physical != tuple(d or 1 for d in scheduled.body.ops[0].cluster_dim) or layout.m > cta_group):
         from ..passes.map_cluster_tiles import MapClusterTiles
-        scheduled = MapClusterTiles(layout, output_grid_axes, persistent_grid=clustered_work).run(scheduled)
+        scheduled = MapClusterTiles(layout, output_grid_axes, persistent_grid=output_grid_size is not None,
+            pocket=output_grid_pocket, fast_axis=output_grid_fast_axis, pocket_order=output_grid_pocket_order).run(scheduled)
     return scheduled
 
 

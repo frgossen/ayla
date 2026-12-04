@@ -182,7 +182,7 @@ def index_expr(ops, cls, a, b):
 
 
 def logical_tile_coordinates(
-    rank, group, layout, groups_m, groups_n, ops, fast_axis="m"
+    rank, group, layout, groups_m, groups_n, ops, fast_axis="m", pocket=None, pocket_order="m"
 ):
     """Build logical CTA coordinates from a cluster rank and work-group index."""
     from .gpu_dialect import IndexAddOp, IndexMulOp, IndexDivOp, IndexModOp
@@ -190,7 +190,13 @@ def logical_tile_coordinates(
     def expr(cls, a, b):
         return index_expr(ops, cls, a, b)
 
-    if fast_axis == "m":
+    if pocket is not None:
+        from .output_grid import pocket_index_coordinates
+
+        gm, gn = pocket_index_coordinates(
+            group, groups_m, groups_n, pocket, ops, fast_axis, pocket_order
+        )
+    elif fast_axis == "m":
         gm = expr(IndexModOp, group, groups_m)
         gn = expr(IndexDivOp, group, groups_m)
     else:

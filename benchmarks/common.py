@@ -544,6 +544,50 @@ def _timestamp_op() -> Callable[[torch.Tensor], None]:
     ).stamp
 
 
+@dataclass
+class _MeasuredGraphs:
+    graphs: list[torch.cuda.CUDAGraph]
+    timestamps: torch.Tensor
+    launches: tuple[Callable, ...]
+    args: tuple[torch.Tensor, ...]
+
+def _capture_timed_launches(launches, args, *, warmups: int = 3) -> _MeasuredGraphs:
+    """Capture comparisons with identical timestamp storage addresses.
+
+    Replay one graph at a time, synchronize, and read the shared timestamp
+    buffer before replaying another. Separate timestamp buffers add different
+    memory operations to the measured span. Retaining launchers and tensors
+    also keeps driver modules and captured argument storage alive.
+    """
+    launches, args = tuple(launches), tuple(args)
+    if not launches or type(warmups) is not int or warmups < 0:
+        raise ValueError("timed capture requires launches and nonnegative warmups")
+    device = args[0].device if args else torch.device("cuda")
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device)
+        stamp = _timestamp_op()
+        timestamps = torch.empty(2, dtype=torch.int64, device=device)
+        stamp(timestamps[0])
+        stream.synchronize()
+        for launch in launches:
+            ensure_loaded = getattr(launch, "ensure_loaded", None)
+            if ensure_loaded is not None:
+                ensure_loaded()
+        for launch in launches:
+            for _ in range(warmups):
+                launch(*args)
+        stream.synchronize()
+        graphs = []
+        for launch in launches:
+            graph = torch.cuda.CUDAGraph()
+            # Let torch select its non-default capture stream.
+            with torch.cuda.graph(graph):
+                stamp(timestamps[0])
+                launch(*args)
+                stamp(timestamps[1])
+            graphs.append(graph)
+    return _MeasuredGraphs(graphs, timestamps, launches, args)
+
 def _time_inference(
     chain: torch.cuda.CUDAGraph,
     stamps: torch.Tensor,

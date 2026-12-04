@@ -12,6 +12,7 @@ from ..gpu_dialect import (
     IndexLtOp,
     IndexModOp,
     IndexMulOp,
+    PTXTemplateOp,
     SelectOp,
 )
 
@@ -41,9 +42,11 @@ def exact_affine(value):
 def uniform_guard_scope(value, kernel):
     """The widest collective over which a pure index predicate is uniform.
 
-    A two-CTA X pair is aligned at an even block index. Comparing bx plus
-    an even cluster-uniform offset with an even bound gives one shared
-    predicate. Unknown producers and thread-dependent predicates stay unknown.
+    Dividing a block index by the cluster extent on its axis gives the same
+    value for each CTA in the cluster. An X pair starts at an even block
+    index, so comparing bx plus an even cluster-uniform offset with an even
+    bound gives one shared predicate. Unknown producers and thread-dependent
+    predicates stay unknown.
     """
     pure = (
         IndexConstantOp,
@@ -57,12 +60,32 @@ def uniform_guard_scope(value, kernel):
 
     def uniform(v, scope):
         op = v.definition
+        if isinstance(op, PTXTemplateOp):
+            # Explicit result contracts for completed shared publication.
+            # Effectful templates are not thereby pure or movable. Derived
+            # index templates propagate only their operands' uniformity.
+            declared = op.attrs.get("uniform_result_scope")
+            if declared in ("block", "cluster"):
+                promised = CollectiveScope.BLOCK if declared == "block" else CollectiveScope.CLUSTER
+                return scope <= promised
+            if op.attrs.get("uniform_index") and op.attrs.get("pure"):
+                return all(uniform(arg, scope) for arg in op.operands)
+            return False
         if isinstance(op, BlockIdOp):
             if scope == CollectiveScope.GRID:
                 return False
             return (
                 scope == CollectiveScope.BLOCK or kernel.cluster_dim[op.axis.value] == 1
             )
+        if scope == CollectiveScope.CLUSTER and isinstance(op, IndexDivOp):
+            block_id = op.lhs.definition
+            divisor = op.rhs.definition
+            if (
+                isinstance(block_id, BlockIdOp)
+                and isinstance(divisor, IndexConstantOp)
+                and divisor.value == kernel.cluster_dim[block_id.axis.value]
+            ):
+                return True
         if isinstance(op, Block):
             parent = op.parent_op
             if not isinstance(parent, ForOp):

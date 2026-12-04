@@ -161,6 +161,8 @@ class TileMatmul(LoweringPass):
         retain_dst_tiling_scheme: bool = False,
         pad_to_cluster: bool = False,
         cluster_layout=None,
+        output_grid_pocket=None,
+        output_grid_pocket_order: str = "m",
     ) -> None:
         super().__init__(
             retain_dst_tiling_scheme=retain_dst_tiling_scheme,
@@ -174,6 +176,8 @@ class TileMatmul(LoweringPass):
             reversed_dims=list(reversed_dims or []),
             pad_to_cluster=pad_to_cluster,
             cluster_layout=cluster_layout,
+            output_grid_pocket=output_grid_pocket,
+            output_grid_pocket_order=output_grid_pocket_order,
         )
         if pad_to_cluster and (not allow_partial_tiles or any(
                 binding is None or binding[0] != CollectiveLevel.BLOCK
@@ -448,8 +452,10 @@ class TileMatmul(LoweringPass):
             iteration_ops.extend([size, rank, group])
             mb, nb = (ubs[self.op_dims.index(dim)] for dim in ('M','N'))
             fast = self.op_dims[-1].lower()
-            mi, ni = logical_tile_coordinates(rank.result(), group.result(), layout,
-                mb // layout.m, nb // layout.n, iteration_ops, fast)
+            group_index = group.result()
+            mi, ni = logical_tile_coordinates(rank.result(), group_index, layout,
+                mb // layout.m, nb // layout.n, iteration_ops, fast,
+                pocket=self.output_grid_pocket, pocket_order=self.output_grid_pocket_order)
             stride = IndexConstantOp.build(mb if fast == 'm' else nb)
             coarse = IndexMulOp.build(ni if fast == 'm' else mi, stride.result())
             flat = IndexAddOp.build(coarse.result(), mi if fast == 'm' else ni)

@@ -35,6 +35,8 @@ def blackwell_tcgen05_gemm_module(
     dtype: str = "bf16",
     output_grid_size: int | None = None,
     output_grid_fast_axis: str = "m",
+    output_grid_pocket: tuple[int, int] | None = None,
+    output_grid_pocket_order: str = "m",
     output_store: str = "global",
     output_slices: int = 1,
     output_store_buffers: int = 1,
@@ -308,6 +310,8 @@ def blackwell_tcgen05_gemm_module(
           }}
         }}
     """)
+    if batch is not None and output_grid_pocket is not None:
+        raise ValueError("output pockets do not support batched GEMMs")
     if batch is not None:
         if bias or output_column_major or batch < 1:
             raise ValueError("native batching requires positive batch and an unbiased row-major output")
@@ -358,6 +362,8 @@ def blackwell_tcgen05_gemm_module(
         output_grid_size=output_grid_size,
         output_grid_axes=axes,
         output_grid_fast_axis=output_grid_fast_axis,
+        output_grid_pocket=output_grid_pocket,
+        output_grid_pocket_order=output_grid_pocket_order,
         cluster_m_ctas=cluster_m_ctas,
         cluster_n_ctas=cluster_n_ctas,
         cluster_dim=cluster_dim,
