@@ -294,6 +294,32 @@ def _hoist_async_moves(ops: list[Op], *, preserve_issue_order: bool = False,
     ops[:] = allocations + [op for op in ops if op not in set(allocations)]
 
 
+def _sink_tmem_releases(ops: list[Op]) -> None:
+    """Issue each TMEM deallocation after the work that does not depend on it.
+
+    A release only frees its columns, yet its pair rendezvous blocks the
+    issuing warp, delaying the remaining output stores. It sinks past
+    independent ops, never past a later TMEM allocation, and then back above
+    the block's trailing waits so its latency overlaps their drain.
+    """
+    def allocates_tmem(op):
+        return any(isinstance(inner, AllocOp) and isinstance(inner.result().type, TmemTensorType)
+                   for inner in iter_ops(op))
+
+    releases = [op for op in ops if isinstance(op, DeallocOp) and isinstance(op.value.type, TmemTensorType)]
+    effect_roots = functools.cache(_effect_roots)
+    for release in reversed(releases):
+        j = next(i for i, o in enumerate(ops) if o is release)
+        while (j + 1 < len(ops) and not allocates_tmem(ops[j + 1])
+               and _can_swap(ops[j], ops[j + 1], effect_roots)):
+            ops[j], ops[j + 1] = ops[j + 1], ops[j]
+            j += 1
+        if j + 1 == len(ops):
+            while j > 0 and isinstance(ops[j - 1], AwaitOp) and _can_swap(ops[j - 1], ops[j], effect_roots):
+                ops[j - 1], ops[j] = ops[j], ops[j - 1]
+                j -= 1
+
+
 def _sink_awaits(ops: list[Op], *, reverse: bool = False) -> None:
     # Targets: the awaits; then sink each toward its first consumer.
     # Reverse visits can queue every independent MMA bank, but change K-loop
@@ -525,6 +551,7 @@ class ScheduleAsync(Pass):
             _queue_bulk_waits(ops, self.store_pending_groups)
         if self.compute_issue_group_size > 1 and isinstance(block.parent_op, ForOp):
             _group_async_computes(ops, self.compute_issue_group_size)
+        _sink_tmem_releases(ops)
         block.ops = ops
         super().run_block(block)
 

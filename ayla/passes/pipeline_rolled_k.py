@@ -33,7 +33,7 @@ from ..gpu_dialect import (
     MatmulOp,
     TileOp,
     is_side_effect_free,
-    physical_layout,
+    stage_axis,
     execution_issuer_warp,
 )
 
@@ -150,9 +150,8 @@ class LowerRolledK(LoweringPass):
             ops.extend([span, bank])
             for original in banks:
                 root = original.definition.arg
-                layout = physical_layout(original.type)
-                indices = ([0, bank.result()] if layout is not None
-                           and layout[1] == "block_major" else [bank.result(), 0])
+                indices = ([0, bank.result()] if stage_axis(original.type)
+                           else [bank.result(), 0])
                 view = TileOp.build(root, indices, original.type)
                 ops.append(view)
                 values[original] = view.result()
@@ -253,16 +252,28 @@ class LowerRolledK(LoweringPass):
         from .unroll_loop import UnrollLoop
         shape = LoopSchedule(**(kernel.attrs.get("loop_schedule", {}).get("reduction", {})
                                 if kernel is not None else {}))
+
+        def transform_loop(loop, transform):
+            # The loop was just emitted, so the transform has never visited
+            # the surrounding operand storage, event arenas, or tile indices.
+            ops = list(iter_ops(loop))
+            local = {value for node in ops for value in node.results}
+            local.update(arg for node in ops for block in node.blocks for arg in block.arguments)
+            transform.value_map.update(
+                (value, value) for node in ops for value in node.operands if value not in local
+            )
+            replacement, _ = transform.lower_op(loop)
+            return replacement
+
         main_ops = [main]
         if shape.peel_front or shape.peel_back:
             from .peel_loop import PeelLoop
-            main_ops, _ = PeelLoop("rolled_k_main", shape.peel_front, shape.peel_back).lower_for(main)
+            main_ops = transform_loop(main, PeelLoop("rolled_k_main", shape.peel_front, shape.peel_back))
         if shape.unroll > 1:
             transformed = []
             for piece in main_ops:
                 if isinstance(piece, ForOp) and piece.trip_count >= shape.unroll:
-                    unrolled, _ = UnrollLoop(shape.unroll, "rolled_k_main").lower_for(piece)
-                    transformed.extend(unrolled)
+                    transformed.extend(transform_loop(piece, UnrollLoop(shape.unroll, "rolled_k_main")))
                 else:
                     transformed.append(piece)
             main_ops = transformed

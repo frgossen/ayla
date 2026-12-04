@@ -83,7 +83,8 @@ def test_full_range_unsigned_constant_division_gpu(divisor):
     source = torch.tensor(values, dtype=torch.int64, device="cuda").to(torch.int32)
     output = torch.empty((2, len(values)), dtype=torch.int32, device="cuda")
     kernel = arithmetic_kernel(divisor, len(values))
-    make_ptx_launcher(kernel)(source, output)
+    # These pointers carry uint32 bit patterns through the IR's FP32 storage type.
+    make_ptx_launcher(kernel)(source.view(torch.float32), output.view(torch.float32).flatten())
     expected = torch.tensor([values], dtype=torch.int64, device="cuda")
     assert torch.equal(
         output[0].to(torch.int64) & (2**32 - 1), (expected // divisor)[0]

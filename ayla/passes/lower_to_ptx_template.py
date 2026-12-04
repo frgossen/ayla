@@ -1190,21 +1190,25 @@ class LowerToPtxTemplate(LoweringPass):
         if ownership.group_row_stride:
             template += textwrap.dedent(f"""\
                 mov.u32 ${{b32:row_group}}, %tid.x;
-                shr.u32 ${{b32:row_group}}, ${{b32:row_group}}, 7;
+                bfe.u32 ${{b32:row_group}}, ${{b32:row_group}}, 7, 1;
                 mad.lo.u32 ${{b32:row}}, ${{b32:row_group}}, {ownership.group_row_stride}, ${{b32:row}};
             """)
         group_columns = ownership.group_column_stride(cast(int, fragment_type.sizes[1]))
         if group_columns:
             template += "mov.u32 ${b32:column_group}, %tid.x;\n"
-            template += f"shr.u32 ${{b32:column_group}}, ${{b32:column_group}}, {6 if ownership.paired_m64 else 7};\n"
             if ownership.paired_m64:
+                template += "shr.u32 ${b32:column_group}, ${b32:column_group}, 6;\n"
                 template += "and.b32 ${b32:column_group}, ${b32:column_group}, 1;\n"
+            else:
+                template += "bfe.u32 ${b32:column_group}, ${b32:column_group}, 7, 1;\n"
         global_memory = isinstance(memory_type, GmemTensorType)
         if group_columns and global_memory:
             template += f"mad.lo.u32 ${{b32:column_bytes}}, ${{b32:column_group}}, {group_columns * dtype_bytes}, ${{b32:column_bytes}};\n"
         if is_load and not (global_memory and memory_type.strides[0] == 0):
             raise NotImplementedError("row fragment loads currently require a broadcast row bias")
-        masked = not is_load and global_memory and kernel is not None and kernel.attrs.get("masked_global_store")
+        masked = global_memory and kernel is not None and kernel.attrs.get(
+            "masked_bias_load" if is_load else "masked_global_store"
+        )
         index_ops, origins = [], []
         if masked:
             if f32:
@@ -1242,7 +1246,7 @@ class LowerToPtxTemplate(LoweringPass):
             assert root is not None and isinstance(root.type, SmemTensorType)
             if order != "block_major" or memory_type.swizzle not in (
                 None,
-                _block_swizzle(block_width),
+                _block_swizzle(block_width * dtype_bytes // 2),
             ):
                 raise NotImplementedError(
                     f"row fragments store to block-major smem; got {memory_type}"
@@ -3724,7 +3728,7 @@ class LowerToPtxTemplate(LoweringPass):
             coordinate = "st_col" if transposed else "st_row"
             template += textwrap.dedent(f"""\
                 mov.u32 ${{b32:st_group}}, %tid.x;
-                shr.u32 ${{b32:st_group}}, ${{b32:st_group}}, 7;
+                bfe.u32 ${{b32:st_group}}, ${{b32:st_group}}, 7, 1;
                 mad.lo.u32 ${{b32:{coordinate}}}, ${{b32:st_group}}, {group_rows}, ${{b32:{coordinate}}};
             """)
         # A lane's matrix starts up to 24 columns into the 32 an x4 covers;
@@ -3743,7 +3747,7 @@ class LowerToPtxTemplate(LoweringPass):
         """)
         groups = (
             _stmatrix_transposed_groups(
-                register_starts, n_dim, col_start, root_sizes[1], tile_rows
+                register_starts, n_dim, col_start, root_sizes[1], block_width, tile_rows
             )
             if transposed
             else _stmatrix_groups(
@@ -4380,7 +4384,8 @@ def _tmem_warp_address_ptx(pointer: str, group_row_stride: int = 0, group_column
 
     A tensor-memory address holds the lane in its upper 16 bits, and warp
     ``w`` of a warp group can only access lanes ``32 * (w % 4)`` onward. The
-    template's ``warp`` operand is the kernel's warp index.
+    template's ``warp`` operand is the kernel's warp index. The group bit
+    selects the half within an eight-warp fragment.
     """
     template = textwrap.dedent(f"""\
         and.b32 ${{b32:tmem_lane}}, ${{b32:operand.warp.val}}, 3;
@@ -4389,24 +4394,24 @@ def _tmem_warp_address_ptx(pointer: str, group_row_stride: int = 0, group_column
     """)
     if group_row_stride:
         template += textwrap.dedent(f"""\
-            shr.u32 ${{b32:tmem_group}}, ${{b32:operand.warp.val}}, 2;
+            bfe.u32 ${{b32:tmem_group}}, ${{b32:operand.warp.val}}, 2, 1;
             mad.lo.u32 ${{b32:taddr}}, ${{b32:tmem_group}}, {group_row_stride << 16}, ${{b32:taddr}};
         """)
     if group_column_stride:
         template += textwrap.dedent(f"""\
-            shr.u32 ${{b32:tmem_column_group}}, ${{b32:operand.warp.val}}, 2;
+            bfe.u32 ${{b32:tmem_column_group}}, ${{b32:operand.warp.val}}, 2, 1;
             mad.lo.u32 ${{b32:taddr}}, ${{b32:tmem_column_group}}, {group_column_stride}, ${{b32:taddr}};
         """)
     return template
 
 
 def _tmem_fragment_ptx(pointer: str, ownership: TmemWarpLayout, layout: str, columns: int,
-                       registers: list[str], *, is_load: bool) -> str:
+                       registers: list[str], *, is_load: bool, wait: bool = True) -> str:
     """Address the warp's TMEM rows and columns, then move ``registers`` to or from them."""
     return _tmem_warp_address_ptx(
         pointer, ownership.group_row_stride, 0 if ownership.paired_m64 else ownership.group_column_stride(columns)
     ) + _tmem_access_ptx(layout, ownership.columns_per_warp(columns), registers, is_load=is_load,
-                         rows_per_warp=ownership.rows_per_warp)
+                         rows_per_warp=ownership.rows_per_warp, wait=wait)
 
 
 def _tmem_access_ptx(
@@ -4416,6 +4421,7 @@ def _tmem_access_ptx(
     *,
     is_load: bool,
     rows_per_warp: int = 32,
+    wait: bool = True,
 ) -> str:
     """Move a fragment between ``${b32:taddr}`` and ``registers``, then wait.
 
@@ -4438,7 +4444,7 @@ def _tmem_access_ptx(
             if is_load
             else f"{instruction} [${{b32:tmem_access}}], {{{regs}}}{suffix};\n"
         )
-    return template + f"tcgen05.wait::{'ld' if is_load else 'st'}.sync.aligned;\n"
+    return template + (f"tcgen05.wait::{'ld' if is_load else 'st'}.sync.aligned;\n" if wait else "")
 
 
 # Accumulator fragments built from m16n8 blocks differ only in where a
@@ -4535,12 +4541,16 @@ def _build_wgmma_layout_0_dynamic_offset(
     ops.append(lane_div_4)
     row = IndexAddOp.build(warp_row.result(), lane_div_4.result())
     ops.append(row)
+    if warp_group_rows or warp_group_columns:
+        group_ordinal = IndexDivOp.build(tid_x, c128.result())
+        two_groups = IndexConstantOp.build(2)
+        group = IndexModOp.build(group_ordinal.result(), two_groups.result())
+        ops.extend([group_ordinal, two_groups, group])
     if warp_group_rows:
-        group = IndexDivOp.build(tid_x, c128.result())
         stride = IndexConstantOp.build(warp_group_rows)
         group_row = IndexMulOp.build(group.result(), stride.result())
         row = IndexAddOp.build(row.result(), group_row.result())
-        ops.extend([group, stride, group_row, row])
+        ops.extend([stride, group_row, row])
 
     # col = (lane % 4) * 2
     lane_mod_4 = IndexModOp.build(lane.result(), c4.result())
@@ -4556,11 +4566,10 @@ def _build_wgmma_layout_0_dynamic_offset(
         ops.extend([pair_stride, pair_col, col])
 
     if warp_group_columns:
-        group = IndexDivOp.build(tid_x, c128.result())
         stride = IndexConstantOp.build(warp_group_columns)
         group_col = IndexMulOp.build(group.result(), stride.result())
         col = IndexAddOp.build(col.result(), group_col.result())
-        ops.extend([group, stride, group_col, col])
+        ops.extend([stride, group_col, col])
 
     # byte_offset = row * row_stride_bytes + col * column_stride_bytes
     row_stride = IndexConstantOp.build(row_stride_bytes)
@@ -4700,6 +4709,7 @@ def _stmatrix_transposed_groups(
     n_dim: int,
     col_start: int,
     dst_rows: int,
+    block_width: int,
     tile_rows: int,
 ) -> list[tuple[list[int], int]]:
     """Registers and static offsets of each transposed STMatrix.
@@ -4716,6 +4726,7 @@ def _stmatrix_transposed_groups(
             n_dim,
             col_start,
             dst_rows,
+            block_width=block_width,
             tile_rows=tile_rows,
             transposed=True,
         )

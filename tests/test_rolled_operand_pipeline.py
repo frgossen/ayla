@@ -252,6 +252,22 @@ def test_cleanup_preserves_distinct_event_observations():
     assert before == after == 5
 
 
+def test_peeling_and_unrolling_keep_outer_values_in_scope():
+    module = blackwell_tcgen05_gemm_module(
+        m=256, n=192, k=1088, dtype="bf16", cta_group=2,
+        output_n_tile=96, output_store="stmatrix", operand_stages=4,
+        pipeline={"mma_pending": 2, "reduction": {
+            "form": "rolled", "unroll": 2, "peel_front": 1, "peel_back": 1,
+        }},
+    )
+    expanded = LowerRolledK().run(clone_op(module, {}))
+    assert_dominance(expanded.body)
+    [steady] = [loop for loop in find_ops_of_type(expanded, ForOp)
+                if loop.attrs.get("label") == "rolled_k_main"]
+    assert steady.step == 2
+    assert make_ptx_kernel(module).ptx
+
+
 @pytest.mark.parametrize('queue', [1, 3, 4])
 def test_non_power_of_two_steady_loop_carries_descriptors_phases_and_lane(queue):
     import re

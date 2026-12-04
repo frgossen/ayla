@@ -440,6 +440,26 @@ class Folding(LoweringPass):
         return new_ops, [result]
 
 
+    def _multiple_plus_offset(self, value: Value, modulus: int) -> tuple[Value, int, int] | None:
+        """``value`` as ``x * c + d`` with ``modulus`` dividing ``c``.
+
+        Returns ``(x, c, d)`` only when ``x * c + d`` is provably
+        non-negative, so floor and truncating division agree.
+        """
+        base, offset = self._decompose_add(value)
+        if base is None or not isinstance(base.definition, IndexMulOp):
+            return None
+        mul = base.definition
+        factor, other = self._const_val(mul.rhs), mul.lhs
+        if factor is None:
+            factor, other = self._const_val(mul.lhs), mul.rhs
+        if factor is None or factor <= 0 or factor % modulus:
+            return None
+        bounds = self._range(other)
+        if bounds is None or bounds[0] * factor + offset < 0:
+            return None
+        return cast(Value, self.value_map.get(other, other)), factor, offset
+
     @lowers(IndexDivOp)
     def lower_div(
         self, op: IndexDivOp,
@@ -458,6 +478,19 @@ class Folding(LoweringPass):
             return [], [lhs]
         if rhs_val is None:
             return None
+        # (x * c + d) / m == x * (c / m) + floor(d / m) when m divides c.
+        if rhs_val > 0 and (split := self._multiple_plus_offset(op.lhs, rhs_val)) is not None:
+            x, factor, offset = split
+            scale = IndexConstantOp.build(factor // rhs_val)
+            scaled = IndexMulOp.build(x, scale.result())
+            new_ops: list[Op] = [scale, scaled]
+            result = scaled.result()
+            if offset // rhs_val:
+                bias = IndexConstantOp.build(offset // rhs_val)
+                total = IndexAddOp.build(result, bias.result())
+                new_ops += [bias, total]
+                result = total.result()
+            return new_ops, [result]
         bounds = self._range(op.lhs)
         if bounds is None:
             return None
@@ -492,6 +525,10 @@ class Folding(LoweringPass):
         # A value already below the modulus is its own remainder.
         if rhs_val is None:
             return None
+        # (x * c + d) % m == d % m when m divides c.
+        if rhs_val > 0 and (split := self._multiple_plus_offset(op.lhs, rhs_val)) is not None:
+            new_op = IndexConstantOp.build(split[2] % rhs_val)
+            return [new_op], [new_op.result()]
         bounds = self._range(op.lhs)
         if bounds is None:
             return None

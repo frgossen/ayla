@@ -133,16 +133,17 @@ def _verify_transposed_fragment_store(op: MoveOp) -> None:
         if dst.dtype != src.dtype or list(dst.strides) != [1, dst.sizes[0]]:
             raise ValueError("FP32 transposed fragment stores need dense column-major memory")
         return
+    layout = physical_layout(dst) if isinstance(dst, SmemTensorType) else None
     if not (
         isinstance(dst, SmemTensorType)
         and isinstance(src.dtype, (BF16Type, F16Type))
-        and dst.swizzle == "128B"
         and list(dst.strides) == [1, dst.sizes[0]]
-        and physical_layout(dst) == (64, "block_major")
+        and layout in ((16, "block_major"), (32, "block_major"), (64, "block_major"))
+        and dst.swizzle == f"{2 * layout[0]}B"
     ):
         raise ValueError(
             "a transposed WGMMA fragment store needs a 16-bit fragment and a "
-            f"128B-swizzled, 64-wide block-major smem destination; got {dst}"
+            f"matching swizzled block-major smem destination; got {dst}"
         )
 
 
@@ -427,6 +428,14 @@ def _verify_completion_group(op: AsyncOp | AwaitOp) -> None:
             raise ValueError("paired completion requires a TMA or tcgen05 lock in complete adjacent rank pairs")
 
 
+def _aligned_fragment_warps(actors: frozenset[int], warps: int, total_warps: int) -> bool:
+    if warps not in (4, 8) or len(actors) != warps:
+        return False
+    first = min(actors)
+    return (first >= 0 and first % warps == 0 and first + warps <= total_warps
+            and actors == frozenset(range(first, first + warps)))
+
+
 class VerifyGpuDialect(VerificationPass):
     """Check GPU dialect invariants and lowering requirements."""
 
@@ -486,8 +495,10 @@ class VerifyGpuDialect(VerificationPass):
             if selected != actors:
                 raise ValueError('participant region predicate must match its declared warps')
         elif isinstance(op, (MoveOp, TmaMoveOp, ElementwiseOp)) and fragments:
-            if actors not in (frozenset(range(4)), frozenset(range(4, 8))) or any(t.warps != 4 for t in fragments):
-                raise ValueError('participant fragments require an aligned group of four warps')
+            kernel = find_ancestor_of_type(op, KernelOp)
+            if kernel is None or any(not _aligned_fragment_warps(actors, t.warps, kernel.num_threads // 32)
+                                     for t in fragments):
+                raise ValueError('participant fragments require an aligned group of four or eight warps')
         elif isinstance(op, (AsyncOp, MatmulOp, MoveOp, TmaMoveOp, ElementwiseOp)):
             if actors != frozenset({execution_issuer_warp(op)}):
                 raise ValueError('async and engine participants must be the issuing warp')
@@ -1245,16 +1256,16 @@ class VerifyGpuDialect(VerificationPass):
                 actors = next((execution_warps(parent) for parent in iter_ancestors(op)
                                if isinstance(parent, IfOp) and execution_warps(parent) is not None), None)
             valid = (kernel.num_threads == required * 32 and required in (4, 8)
-                     if actors is None else fragment is not None and required == 4
-                     and actors in (frozenset(range(4)), frozenset(range(4, 8))))
+                     if actors is None else fragment is not None
+                     and _aligned_fragment_warps(actors, required, kernel.num_threads // 32))
             # The completed persistent region assigns each whole job to an
-            # aligned four-warp group during expansion. Its serial body has
+            # aligned warp group during expansion. Its serial body has
             # no participant annotation yet; check the generated groups again
             # before they become PTX templates.
             persistent = find_ancestor_of_type(op, PersistentPipelineOp)
-            valid |= (actors is None and fragment is not None and required == 4
+            valid |= (actors is None and fragment is not None and required in (4, 8)
                       and persistent is not None and persistent.attrs.get("job_regions") is True
-                      and kernel.block_dim == (256, 1, 1))
+                      and kernel.block_dim == (2 * required * 32, 1, 1))
             if not valid:
                 raise ValueError('TMEM fragment warps must match the CTA or a declared aligned participant group')
         if full_warp and find_ancestor_of_type(op, AsyncOp) is None:

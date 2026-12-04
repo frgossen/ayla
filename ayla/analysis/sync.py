@@ -707,8 +707,10 @@ def _transfer_memory_effects(
         ordered = ordered_async_roots(batch)
         ordering_lock = batch.lock
         ordering_issuer = execution_issuer_warp(batch)
-    if (ordered and async_lock is not None and async_lock.type.kind == 'tcgen05' and kernel is not None
-            and kernel.attrs.get('ordered_mma_completion')):
+    if ordered and async_lock is not None and async_lock.type.kind == 'tcgen05':
+        # The engine and common-issuer checks below establish this frontier.
+        # A scheduling attribute must not hide older accumulator writes from
+        # a final result completion in an otherwise identical native pipeline.
         issuer = execution_issuer_warp(op)
         if ordered_peer_cache is None:
             ordered_peer_cache = {}

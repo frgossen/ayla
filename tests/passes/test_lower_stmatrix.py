@@ -33,6 +33,8 @@ def test_lowers_128b_block_major_move_with_stmatrix():
     assert "mad.lo.u32 ${b32:st_off}, ${b32:st_row}, 64" in template
 
 
+
+
 def test_lowers_128b_block_major_column_slice():
     module = gpu_dialect.parse_module(
         textwrap.dedent("""\
@@ -215,10 +217,11 @@ def test_unsupported_transposed_store_fails_verification(
         verify_gpu_dialect(module)
 
 
-def test_transposed_store_groups_trailing_pairs_for_each_m_tile():
+@pytest.mark.parametrize("block_width", [16, 32, 64])
+def test_transposed_store_groups_trailing_pairs_for_each_m_tile(block_width):
     smem = (
-        'smem<128x104xbf16 strides=[1, 128] swizzle="128B" '
-        'attrs={physical_layout: {block_width: 64, order: "block_major"}}>'
+        f'smem<128x104xbf16 strides=[1, 128] swizzle="{2 * block_width}B" '
+        f'attrs={{physical_layout: {{block_width: {block_width}, order: "block_major"}}}}>'
     )
     fragment = 'wgrmem<128x104xbf16 warps=4 layout="wgmma_layout_0">'
     module = gpu_dialect.parse_module(

@@ -15,7 +15,9 @@ from ayla import (
     make_ptx_kernel,
 )
 from ayla.gpu_dialect import (
+    BlockIdOp,
     ClusterBlockIdsOp,
+    CollectiveAxis,
     ConstantOp,
     F32Type,
     IfOp,
@@ -170,19 +172,27 @@ def test_codegen_rejects_cluster_dimension_after_grid_resolution():
 
 
 def test_codegen_if_branches_over_its_body():
-    lhs = IndexConstantOp.build(3)
+    lhs = BlockIdOp.build(CollectiveAxis.X)
     rhs = IndexConstantOp.build(4)
     condition = IndexLtOp.build(lhs.result(), rhs.result())
-    guarded_value = IndexConstantOp.build(1)
-    conditional = IfOp.build(condition.result(), Block(ops=[guarded_value]))
+    dst = Value(name="dst", type=GmemTensorType.build((8,), F32Type()))
+    guarded_store = PTXTemplateOp.build(
+        [dst, lhs.result()], [], operand_names=["dst", "idx"],
+        template=(
+            "mul.wide.u32 ${b64:offset}, ${b32:operand.idx.val}, 4;\n"
+            "add.u64 ${b64:address}, ${b64:operand.dst.ptr}, ${b64:offset};\n"
+            "st.global.u32 [${b64:address}], 1;\n"
+        ),
+    )
+    conditional = IfOp.build(condition.result(), Block(ops=[guarded_store]))
     module = ModuleOp.build(
         Block(
             ops=[
                 KernelOp.build(
                     "conditional",
-                    Block(ops=[lhs, rhs, condition, conditional]),
-                    grid_dim=(1, 1, 1),
-                    block_dim=(32, 1, 1),
+                    Block(arguments=[dst], ops=[lhs, rhs, condition, conditional]),
+                    grid_dim=(8, 1, 1),
+                    block_dim=(1, 1, 1),
                 )
             ]
         )

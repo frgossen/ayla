@@ -2154,6 +2154,17 @@ def physical_layout(
     return block_width, order
 
 
+def stage_axis(tensor_type: SmemTensorType) -> int:
+    """Axis along which consecutive stages of a 2-D shared bank stay contiguous.
+
+    Row-major banks stack along rows; K-blocked and column-major (MN-major)
+    banks stack along K.
+    """
+    layout = physical_layout(tensor_type)
+    column_major = tensor_type.sizes[0] > 1 and tensor_type.strides[0] == 1
+    return int(column_major or (layout is not None and layout[1] == "block_major"))
+
+
 @gpu_dialect.register_type("rmem")
 class RmemTensorType(RegMemTensorType):
     """Register-memory tensor (per-thread).
