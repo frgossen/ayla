@@ -158,8 +158,23 @@ def make_blackwell_router_launcher(*, m, n, k, dtype="f16", configuration=None):
             m=n if transpose else m, n=m if transpose else n, k=k, dtype=dtype, **config
         )
         reduction = None
+    partial_kernel = make_ptx_kernel(partial)
+    if reduction is None and "native_schedule" not in config:
+        from .multicast_schedule import prepare_blackwell_multicast
+        from ..ptx_runtime import make_ptx_launcher
+
+        def build(candidate):
+            if candidate is config:
+                return make_ptx_launcher(partial_kernel)
+            return make_ptx_launcher(make_ptx_kernel(blackwell_tcgen05_gemm_module(
+                m=n if transpose else m, n=m if transpose else n, k=k, dtype=dtype,
+                **candidate,
+            )))
+
+        selected, _ = prepare_blackwell_multicast(build, config)
+        partial_kernel = selected.kernel
     return BlackwellSplitKLauncher(
-        make_ptx_kernel(partial),
+        partial_kernel,
         make_ptx_kernel(reduction) if reduction is not None else None,
         m=m,
         n=n,

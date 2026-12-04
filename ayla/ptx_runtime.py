@@ -103,6 +103,47 @@ static uintptr_t module_get_function(
     return reinterpret_cast<uintptr_t>(fn);
 }
 
+static py::dict kernel_resources(
+    uintptr_t function_handle,
+    std::tuple<int, int, int> grid_dim,
+    std::tuple<int, int, int> block_dim,
+    std::tuple<int, int, int> cluster_dim,
+    int64_t shared_mem_bytes
+) {
+    auto fn = reinterpret_cast<CUfunction>(function_handle);
+    CUdevice device;
+    CU_CHECK(cuCtxGetDevice(&device));
+    int sms, local, blocks;
+    CU_CHECK(cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
+    CU_CHECK(cuFuncGetAttribute(&local, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn));
+    auto [gx, gy, gz] = grid_dim;
+    auto [bx, by, bz] = block_dim;
+    auto [cx, cy, cz] = cluster_dim;
+    int cluster_size = cx * cy * cz;
+    CU_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, fn, bx * by * bz, shared_mem_bytes));
+    int resident_clusters = blocks * sms;
+    if (cluster_size > 1) {
+        CUlaunchAttribute attr{};
+        attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+        attr.value.clusterDim = {static_cast<unsigned>(cx), static_cast<unsigned>(cy),
+                                 static_cast<unsigned>(cz)};
+        CUlaunchConfig config{};
+        // A saturated query must remain aligned to the compiled cluster shape.
+        config.gridDimX = cx * 4096; config.gridDimY = cy; config.gridDimZ = cz;
+        config.blockDimX = bx; config.blockDimY = by; config.blockDimZ = bz;
+        config.sharedMemBytes = shared_mem_bytes;
+        config.attrs = &attr; config.numAttrs = 1;
+        CU_CHECK(cuOccupancyMaxActiveClusters(&resident_clusters, fn, &config));
+    }
+    py::dict result;
+    result["local_bytes_per_thread"] = local;
+    result["blocks_per_sm"] = blocks;
+    result["resident_clusters"] = resident_clusters;
+    result["cluster_jobs"] = static_cast<int64_t>(gx) * gy * gz / cluster_size;
+    return result;
+}
+
 static void function_allow_nonportable_cluster(uintptr_t function_handle) {
     auto fn = reinterpret_cast<CUfunction>(function_handle);
     CU_CHECK(cuFuncSetAttribute(
@@ -358,6 +399,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("ptx"), py::arg("optimization_level") = -1);
     m.def("module_unload", &module_unload);
     m.def("module_get_function", &module_get_function);
+    m.def("kernel_resources", &kernel_resources);
     m.def("function_allow_nonportable_cluster", &function_allow_nonportable_cluster);
     m.def("resident_capacity", &resident_capacity);
     m.def("launch_kernel", &launch_kernel,
@@ -378,6 +420,10 @@ class _LauncherExtension(Protocol):
     def module_unload(self, module: int) -> None: ...
 
     def module_get_function(self, module: int, name: str) -> int: ...
+
+    def kernel_resources(self, function: int, grid: tuple[int, int, int],
+                         block: tuple[int, int, int], cluster: tuple[int, int, int],
+                         shared_mem_bytes: int) -> dict: ...
 
     def function_allow_nonportable_cluster(self, function: int) -> None: ...
 
@@ -506,6 +552,21 @@ class PtxLauncher:
     @property
     def signature(self):
         return self._kernel.signature
+
+    @property
+    def kernel(self):
+        """The compiled program and launch geometry."""
+        return self._kernel
+
+    def resources(self) -> dict:
+        """Query placement capacity at this kernel's ordinary resource usage."""
+        self.ensure_loaded()
+        assert self._ext is not None and self._function is not None
+        kernel = self._kernel
+        return self._ext.kernel_resources(
+            self._function, kernel.grid_dim, kernel.block_dim,
+            kernel.cluster_dim or (1, 1, 1), kernel.shared_mem_bytes,
+        )
 
     def __call__(self, *tensors) -> None:
         if self._kernel.requires_residency and not self._resident_configured:

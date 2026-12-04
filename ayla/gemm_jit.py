@@ -14,7 +14,7 @@ from typing import cast
 
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 import textwrap
 from functools import cache
@@ -540,6 +540,34 @@ def build_gemm_module(
     return apply_gemm_schedule_seed_post_build(module, seed)
 
 
+def prepare_gemm_launcher(
+    operation, dtype, batch, m, n, k, seed: GemmScheduleSeed, **operand_layout,
+):
+    """Build the measured Hopper schedule and consider a narrower multicast."""
+    from .gemm_schedule_waves import choose_multicast_launcher
+    from .ptx_codegen import make_ptx_kernel
+    from .ptx_runtime import make_ptx_launcher
+
+    def build(candidate):
+        return make_ptx_launcher(make_ptx_kernel(
+            build_gemm_module(operation, dtype, batch, m, n, k, candidate, **operand_layout)
+        ))
+
+    wide = build(seed)
+    config = seed.builder_config
+    assert config is not None
+    cm = _as_int(config.get("cluster_m_ctas", 1))
+    cn = _as_int(config.get("cluster_n_ctas", 1))
+    if (max(cm, cn) not in (4, 8) or min(cm, cn) != 1
+            or config.get("output_grid_size") is not None
+            or seed.captured_config.get("multicast") is not True):
+        return wide
+    pair = {"cluster_m_ctas": min(cm, 2), "cluster_n_ctas": min(cn, 2)}
+    narrower = replace(seed, captured_config={**seed.captured_config, **pair},
+                       builder_config={**config, **pair})
+    return choose_multicast_launcher(wide, lambda: build(narrower))
+
+
 def gemm_jit_compiler(
     operation: str,
     dtype: str,
@@ -555,9 +583,6 @@ def gemm_jit_compiler(
     The dynamic template only gives the launcher its operand signature; each
     specialization is rebuilt with :func:`build_gemm_module`.
     """
-    from .ptx_codegen import make_ptx_kernel
-    from .ptx_runtime import make_ptx_launcher
-
     if (lhs_batch_interleaved or rhs_batch_interleaved) and (
         operation != "bmm" or lhs_column_major or rhs_column_major
     ):
@@ -607,7 +632,7 @@ def gemm_jit_compiler(
             raise ValueError(
                 f"{kernel.name}: no schedule for {operation} {tuple(batch)}x{m}x{n}x{k}"
             )
-        scheduled = build_gemm_module(
+        return prepare_gemm_launcher(
             operation,
             dtype,
             batch[0] if batch else 1,
@@ -620,7 +645,6 @@ def gemm_jit_compiler(
             lhs_batch_interleaved=lhs_batch_interleaved,
             rhs_batch_interleaved=rhs_batch_interleaved,
         )
-        return make_ptx_launcher(make_ptx_kernel(scheduled))
 
     return ShapeSpecializingJITCompiler(template, compile_specialization)
 

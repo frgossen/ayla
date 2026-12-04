@@ -1,3 +1,6 @@
+import math
+from types import SimpleNamespace
+
 import pytest
 
 from ayla.base.ir import find_ops_of_type
@@ -5,11 +8,36 @@ from ayla.gemm_jit import (
     _DEFAULTS,
     _module,
     _seed,
+    GemmScheduleSeed,
     gemm_jit_compiler,
+    prepare_gemm_launcher,
     select_gemm_schedule,
 )
 from ayla.gemm_schedule_table import CONFIGS, SCHEDULES
 from ayla.gpu_dialect import MatmulOp
+
+
+@pytest.mark.parametrize(("wide_capacity", "pair_capacity", "size"),
+                         [(3, 6, 4), (2, 6, 2), (2, 5, 4)])
+def test_hopper_multicast_uses_compiled_cluster_jobs(monkeypatch, wide_capacity,
+                                                    pair_capacity, size):
+    from ayla import ptx_runtime
+
+    def launcher(kernel):
+        cluster_size = math.prod(kernel.cluster_dim)
+        jobs = math.prod(kernel.grid_dim) // cluster_size
+        return SimpleNamespace(
+            cluster_size=cluster_size,
+            resources=lambda: dict(cluster_jobs=jobs,
+                                   resident_clusters={2: pair_capacity, 4: wide_capacity}[cluster_size],
+                                   local_bytes_per_thread=0),
+        )
+
+    monkeypatch.setattr(ptx_runtime, "make_ptx_launcher", launcher)
+    config = dict(output_m_tile=64, output_n_tile=64, cluster_n_ctas=4,
+                  ptx_optimization_level=None, operand_move_attrs={"lhs": {"multicast": True}})
+    seed = GemmScheduleSeed(dict(config, multicast=True), config, (), None, None)
+    assert prepare_gemm_launcher("mm", "bfloat16", 1, 192, 256, 448, seed).cluster_size == size
 
 
 def test_measured_shape_selects_its_winner():
