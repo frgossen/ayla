@@ -1,0 +1,47 @@
+{
+  "source": "/home/arseniivanov/ayla/.benchmarks/standard_better_benchmark_20261207/source",
+  "source_manifest": "/home/arseniivanov/ayla/.benchmarks/standard_better_benchmark_20261207/models/manifest.json",
+  "source_hash_verification": "all 121 hashes matched",
+  "e2e_timing_reused": "superseded by winner_e2e fresh three-arm measurements; winner_e2e_repair paired retakes replace both arms for helper-failed workloads",
+  "e2e_workloads": 48,
+  "profile_graphs": 83,
+  "profile_mode": "selected official default/CD; fresh separate steady replay profiling without cache flush; exact external GEMM ownership; official timing function untouched",
+  "oss_signatures": 1729,
+  "oss_entries": 1765,
+  "oss_operators": {
+    "addmm": 313,
+    "bmm": 561,
+    "mm": 855
+  },
+  "oss_baseline": "eager recorded PyTorch aten operator, captured by unchanged official CUDA-graph harness; pure cuBLAS control",
+  "oss_installer": "ordinary install()",
+  "oss_cache": "unchanged official BetterBenchmark timing policy",
+  "oss_repetitions": 3,
+  "profile_repetitions": 3,
+  "gpus": {
+    "oss": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "profile": [
+      4,
+      5,
+      6,
+      7
+    ]
+  },
+  "clock_or_power_changes": false,
+  "selection": "No performance selection; all exact OSS signatures retained; existing successful complete BetterBenchmark workload cohort pinned before missing runs",
+  "zero_work_signatures": 12,
+  "zero_work_policy": "Execute and retain all artifacts; exclude twelve zero-dimension signatures from GEMM performance aggregation because they perform no matrix work.",
+  "validation": "Execute all serialized artifacts through normal installer; independent higher-precision checks in default/CD, two changing-input seeds and CUDA graph replay; separate workers on GPUs4-7 after profile completion.",
+  "direct_cublas_paired": true,
+  "direct_cublas_definition": "Pure eager recorded PyTorch aten MM/ADDMM/BMM captured by unchanged official CUDA-graph timing harness; torch.compile identity in control child only.",
+  "combined_standalone_signatures": 2443,
+  "bf16_source": "BetterBenchmark saved shape corpus",
+  "winner_only_policy": "Route only validated actual-native-Ayla standalone winners, three-pair geomean >1; retain identical 48-workload cohort; no schedule promotion",
+  "e2e_source": "winner_e2e and matched stock/winner_e2e_repair overlays",
+  "winner_helper_repair": "Conservative stock fallback if unrealized operands lack physical strides; all graphs of affected workloads retimed with matched stock, fresh caches and original GPUs"
+}

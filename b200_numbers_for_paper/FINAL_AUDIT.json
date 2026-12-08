@@ -1,0 +1,13 @@
+{
+  "repair_graphs": 21,
+  "matched_repaired_pairs": 3,
+  "repair_arms": 2,
+  "all_repair_timings_present": true,
+  "allowed_keys": 25,
+  "routed_keys_in_compile_logs": 8,
+  "no_unlisted_routes": true,
+  "routed_graphs_in_compile_logs": 5,
+  "routed_workloads_in_compile_logs": 5,
+  "source_hashes_matched": 121,
+  "semantics": "Original timing retained on unaffected workloads; all graphs of failed workloads have paired stock/winner retakes."
+}

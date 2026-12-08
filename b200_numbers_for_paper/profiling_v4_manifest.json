@@ -1,0 +1,17 @@
+{
+  "hashes": {
+    "measurement_hooks_v4.py": "a30afb5e0488032210f5a0a75efb628d13edd1d0242fa579e1266e91466b0aca",
+    "cupti_collector.cpp": "27b6a8bc5b6dee4e800badce4be5a85bbc87c109532209ddd248fd5de479019a",
+    "cupti_collector.so": "3f0fb04eb94ca064409c539cf490b07b24c225a0bfc7694e4b79f27483560647",
+    "graph_node_owner.py": "9462d939df7db0d9f939071798b4475121db04da32a4c8afdd40000077ddabb0",
+    "triton_gemm_observer.py": "b1e59fb49f7c3bdd5888be3bddc5dc2b96d0c76656cd73ae4e5943e450d39233",
+    "run_profile_v4.py": "21469f5c3d69953a5ef541152d8e1b71e5f004a176cec4ed0331231603837b38"
+  },
+  "method": "Capture-node ownership propagated through CUPTI graph cloning, then concurrent-kernel/memcpy/memset activity collection.",
+  "replays_per_capture": 21,
+  "profiling_blocks": 3,
+  "captures_per_mode": 1,
+  "cache_flush": false,
+  "retained_raw_graph": true,
+  "plain_event_controls": "Seven replays before and after activity tracing; profiling overhead retained."
+}

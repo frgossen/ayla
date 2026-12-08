@@ -1,0 +1,23 @@
+{
+  "checked_ids": [
+    "7f88c4d41027f8aa",
+    "b96c1b85437b6a8c",
+    "7648a8ed5cc41fd6",
+    "e2a7eb00e45e8319",
+    "681942de6608a5c4",
+    "15ebacfb2a1e5e26",
+    "0e5ed4004685e8ab",
+    "ef1452788ba40ac8"
+  ],
+  "stock_equivalent_ids": [
+    "7f88c4d41027f8aa",
+    "b96c1b85437b6a8c",
+    "7648a8ed5cc41fd6",
+    "e2a7eb00e45e8319",
+    "681942de6608a5c4",
+    "15ebacfb2a1e5e26",
+    "0e5ed4004685e8ab",
+    "ef1452788ba40ac8"
+  ],
+  "protocol": "Fresh stock-only and normal-Ayla default/CD controls; two changing-input seeds; bitwise output hashes."
+}
